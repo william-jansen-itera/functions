@@ -6,25 +6,59 @@ const { claimJob, renewJob, finishJob, releaseJob, markFailed } = require('../li
 app.storageQueue('treePopulateWorker', {
   queueName: 'tree-populate-jobs',
   handler: async (message, context) => {
+    const startedAt = Date.now();
     const jobId = String(message?.jobId ?? '').trim();
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(jobId)) {
       throw new Error('Invalid populate job message.');
     }
 
+    const prefix = `Populate job ${jobId}:`;
+    const elapsed = () => `${Date.now() - startedAt} ms`;
     const job = await claimJob(jobId);
-    if (!job) return;
+    if (!job) {
+      context.log(`${prefix} not claimable (already finished or missing); skipping.`);
+      return;
+    }
+    context.log(`${prefix} claimed after ${elapsed()} (dequeueCount=${context.triggerMetadata?.dequeueCount ?? '?'}, `
+      + `descriptionChars=${String(job.description ?? '').length}).`);
+    const logger = {
+      log: (message) => context.log(`${prefix} ${message}`),
+      warn: (message) => context.warn(`${prefix} ${message}`),
+    };
 
+    const controller = new AbortController();
+    const { signal } = controller;
+    const timeoutError = new Error('Tree population exceeded the 9-minute time limit. Please try again with a smaller tree description.');
+    let deadline;
+    const timedOut = new Promise((_, reject) => {
+      deadline = setTimeout(() => {
+        context.warn(`${prefix} deadline reached after ${elapsed()}; aborting.`);
+        controller.abort(timeoutError);
+        reject(timeoutError);
+      }, Math.max(0, 9 * 60_000 - (Date.now() - startedAt)));
+    });
     const heartbeat = setInterval(() => {
+      if (signal.aborted) return;
       renewJob(jobId, job.attemptToken).catch((error) => context.error('Populate lease renewal failed.', error));
     }, 60_000);
 
     try {
-      const nodes = await generateTreeNodesFromDescription({ name: job.name, description: job.description },
-        () => renewJob(jobId, job.attemptToken));
-      const total = await finishJob(jobId, job.attemptToken, nodes);
-      context.log(`Populate job ${jobId} inserted ${total} nodes.`);
+      const nodes = await Promise.race([
+        generateTreeNodesFromDescription({ name: job.name, description: job.description },
+          () => renewJob(jobId, job.attemptToken), signal, logger),
+        timedOut,
+      ]);
+      signal.throwIfAborted();
+      context.log(`${prefix} generation finished after ${elapsed()}; inserting nodes.`);
+      const insertStartedAt = Date.now();
+      const total = await finishJob(jobId, job.attemptToken, nodes, signal);
+      context.log(`${prefix} inserted ${total} nodes in ${Date.now() - insertStartedAt} ms; total ${elapsed()}.`);
     } catch (error) {
-      context.error(`Populate job ${jobId} failed.`, error);
+      context.error(`${prefix} failed after ${elapsed()}.`, error);
+      if (signal.aborted) {
+        await markFailed(jobId, job.attemptToken, timeoutError.message);
+        return;
+      }
       if (Number(context.triggerMetadata?.dequeueCount ?? 1) >= 5) {
         await markFailed(jobId, job.attemptToken, 'Tree population failed after multiple attempts.');
       } else {
@@ -32,6 +66,7 @@ app.storageQueue('treePopulateWorker', {
       }
       throw error;
     } finally {
+      clearTimeout(deadline);
       clearInterval(heartbeat);
     }
   },

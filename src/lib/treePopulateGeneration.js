@@ -2,10 +2,11 @@ const { AIProjectClient } = require('@azure/ai-projects');
 const { DefaultAzureCredential } = require('@azure/identity');
 
 const MAX_ROOTS = 8;
-const MAX_CHILDREN = 8;
+const MAX_CHILDREN = 6;
 const MAX_LEAVES = 10;
 const MAX_TITLE = 255;
 const MAX_NOTES = 4000;
+const BRANCH_CONCURRENCY = 4;
 
 const title = { type: 'string', minLength: 1, maxLength: MAX_TITLE };
 const leaf = {
@@ -116,39 +117,103 @@ function validateRoots(payload) {
   return normalized;
 }
 
-async function generateTreeNodesFromDescription(tree, onProgress = async () => {}) {
+function countNodes(node) {
+  return 1 + (node.children ?? []).reduce((sum, child) => sum + countNodes(child), 0);
+}
+
+async function generateTreeNodesFromDescription(tree, onProgress = async () => {}, signal, logger = {}) {
+  const log = (message) => logger.log?.(message);
+  const warn = (message) => (logger.warn ?? logger.log)?.(message);
+  signal?.throwIfAborted();
   const endpoint = process.env.AZURE_AI_PROJECT_ENDPOINT;
   const model = process.env.AZURE_AI_MODEL_DEPLOYMENT_NAME;
   if (!endpoint || !model) throw new Error('Foundry project endpoint and model deployment are required.');
   const responses = new AIProjectClient(endpoint, new DefaultAzureCredential()).getOpenAIClient().responses;
 
-  async function request(prompt, schema, schemaName, validate) {
+  async function request(label, prompt, schema, schemaName, validate, callSignal = signal) {
     let lastError;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const response = await responses.create({
-        model, input: [{ type: 'message', role: 'system', content: prompt }],
-        ...(model === 'gpt-5.4' ? { reasoning: { effort: 'medium' } } : {}),
-        text: { verbosity: 'medium', format: { type: 'json_schema', name: schemaName, strict: true, schema } },
-      });
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      callSignal?.throwIfAborted();
+      const call = `Model call ${label} attempt ${attempt}/2`;
+      log(`${call} started (model=${model}, promptChars=${prompt.length}).`);
+      const callStartedAt = Date.now();
+      let response;
       try {
-        const output = String(response?.output_text ?? '').trim();
+        response = await responses.create({
+          model, input: [{ type: 'message', role: 'system', content: prompt }],
+          ...(model === 'gpt-5.4' ? { reasoning: { effort: 'medium' } } : {}),
+          text: { verbosity: 'medium', format: { type: 'json_schema', name: schemaName, strict: true, schema } },
+        }, { signal: callSignal });
+      } catch (error) {
+        warn(`${call} ${callSignal?.aborted ? 'aborted' : 'threw'} after ${Date.now() - callStartedAt} ms: ${error?.message ?? error}`);
+        throw error;
+      }
+      const usage = response?.usage ?? {};
+      const output = String(response?.output_text ?? '').trim();
+      log(`${call} returned in ${Date.now() - callStartedAt} ms (status=${response?.status ?? 'unknown'}`
+        + `${response?.incomplete_details?.reason ? `, incompleteReason=${response.incomplete_details.reason}` : ''}`
+        + `, inputTokens=${usage.input_tokens ?? '?'}, outputTokens=${usage.output_tokens ?? '?'}`
+        + `, reasoningTokens=${usage.output_tokens_details?.reasoning_tokens ?? '?'}, outputChars=${output.length}, responseId=${response?.id ?? '?'}).`);
+      callSignal?.throwIfAborted();
+      try {
         if (!output) throw new Error('Model returned an empty response.');
         return validate(JSON.parse(output));
       } catch (error) {
+        warn(`${call} produced invalid output: ${error?.message ?? error}`);
         lastError = error;
       }
     }
     throw lastError;
   }
 
-  const rootTitles = await request(buildRootTitlePrompt(tree), rootSchema, 'generated_root_titles', validateRoots);
-  const nodes = [];
-  for (const rootTitle of rootTitles) {
-    const branch = await request(buildRootBranchPrompt({ ...tree, rootTitle }), branchSchema, 'generated_root_branch',
-      (payload) => validateNode({ title: rootTitle, children: payload?.children }, 0));
-    nodes.push(branch);
-    await onProgress();
+  const startedAt = Date.now();
+  const rootTitles = await request('roots', buildRootTitlePrompt(tree), rootSchema, 'generated_root_titles', validateRoots);
+  const concurrency = Math.min(BRANCH_CONCURRENCY, rootTitles.length);
+  log(`Generated ${rootTitles.length} root titles after ${Date.now() - startedAt} ms; generating branches with concurrency ${concurrency}.`);
+
+  // Branch calls share a signal so one failure (or the outer deadline) cancels in-flight siblings.
+  const branchController = new AbortController();
+  const branchSignal = branchController.signal;
+  const abortBranches = () => branchController.abort(signal.reason);
+  signal?.addEventListener('abort', abortBranches, { once: true });
+  if (signal?.aborted) abortBranches();
+
+  const nodes = new Array(rootTitles.length);
+  let nextIndex = 0;
+  let completed = 0;
+  let failure;
+  async function branchWorker() {
+    while (nextIndex < rootTitles.length && !branchSignal.aborted) {
+      const index = nextIndex;
+      nextIndex += 1;
+      const rootTitle = rootTitles[index];
+      try {
+        const branch = await request(`branch ${index + 1}/${rootTitles.length}`, buildRootBranchPrompt({ ...tree, rootTitle }),
+          branchSchema, 'generated_root_branch', (payload) => validateNode({ title: rootTitle, children: payload?.children }, 0),
+          branchSignal);
+        nodes[index] = branch;
+        completed += 1;
+        log(`Branch ${index + 1}/${rootTitles.length} has ${countNodes(branch)} nodes (${completed}/${rootTitles.length} done); `
+          + `generation elapsed ${Date.now() - startedAt} ms.`);
+        branchSignal.throwIfAborted();
+        await onProgress();
+      } catch (error) {
+        if (!failure) {
+          failure = error;
+          branchController.abort(error);
+        }
+        return;
+      }
+    }
   }
+
+  try {
+    await Promise.all(Array.from({ length: concurrency }, branchWorker));
+  } finally {
+    signal?.removeEventListener('abort', abortBranches);
+  }
+  signal?.throwIfAborted();
+  if (failure) throw failure;
   return nodes;
 }
 

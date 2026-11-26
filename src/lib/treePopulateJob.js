@@ -79,9 +79,10 @@ async function releaseJob(jobId, token) {
     `));
 }
 
-async function insertBranch(transaction, treeId, nodes, parentId, depth) {
+async function insertBranch(transaction, treeId, nodes, parentId, depth, signal) {
   let count = 0;
   for (const node of nodes) {
+    signal?.throwIfAborted();
     const leaf = depth === 3;
     const inserted = await new sql.Request(transaction)
       .input('tree_id', sql.Int, treeId)
@@ -102,6 +103,7 @@ async function insertBranch(transaction, treeId, nodes, parentId, depth) {
     const nodeId = inserted.recordset[0].id;
     count += 1;
     if (leaf) {
+      signal?.throwIfAborted();
       await new sql.Request(transaction)
         .input('node_id', sql.Int, nodeId)
         .input('notes', sql.NVarChar(sql.MAX), node.notes)
@@ -115,13 +117,14 @@ async function insertBranch(transaction, treeId, nodes, parentId, depth) {
             VALUES (@node_id, @notes, 0, NULL, SYSUTCDATETIME(), SYSUTCDATETIME());
         `);
     } else {
-      count += await insertBranch(transaction, treeId, node.children, nodeId, depth + 1);
+      count += await insertBranch(transaction, treeId, node.children, nodeId, depth + 1, signal);
     }
   }
   return count;
 }
 
-async function finishJob(jobId, token, nodes) {
+async function finishJob(jobId, token, nodes, signal) {
+  signal?.throwIfAborted();
   return withSqlConnection(async () => {
     const transaction = new sql.Transaction();
     await transaction.begin();
@@ -148,10 +151,12 @@ async function finishJob(jobId, token, nodes) {
       if (!scope || !scope.sameDescription || Number(scope.maxDepth) !== 3) {
         throw new Error('Tree or saved description changed, or maximum tree depth is not 3.');
       }
-      const totalNodeCount = await insertBranch(transaction, scope.treeId, nodes, null, 0);
+      const totalNodeCount = await insertBranch(transaction, scope.treeId, nodes, null, 0, signal);
+      signal?.throwIfAborted();
       await new sql.Request(transaction)
         .input('tree_id', sql.Int, scope.treeId)
         .query('UPDATE dbo.tree_instance SET updated_at = SYSUTCDATETIME() WHERE id = @tree_id;');
+      signal?.throwIfAborted();
       const completion = await new sql.Request(transaction)
         .input('job_id', sql.UniqueIdentifier, jobId)
         .input('attempt_token', sql.UniqueIdentifier, token)
@@ -164,6 +169,7 @@ async function finishJob(jobId, token, nodes) {
           WHERE id = @job_id AND attempt_token = @attempt_token AND status = 'running';
         `);
       if (completion.rowsAffected[0] !== 1) throw new Error('Populate job completion was rejected.');
+      signal?.throwIfAborted();
       await transaction.commit();
       return totalNodeCount;
     } catch (error) {
