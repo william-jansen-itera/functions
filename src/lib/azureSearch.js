@@ -1,5 +1,6 @@
 const searchEndpoint = process.env.AZURE_SEARCH_ENDPOINT;
 const searchIndexName = process.env.AZURE_SEARCH_INDEX_NAME;
+const searchChunkIndexName = process.env.AZURE_SEARCH_CHUNK_INDEX_NAME;
 const searchAdminKey = process.env.AZURE_SEARCH_ADMIN_KEY;
 const SEARCH_API_VERSION = '2024-07-01';
 
@@ -79,6 +80,75 @@ function buildAttachmentSearchDocumentId(blobUrl) {
   return encodeSearchKey(normalizedBlobUrl);
 }
 
+function getSourceDocumentId(documentId) {
+  if (documentId.startsWith('node-')) {
+    return documentId;
+  }
+  const decoded = Buffer.from(documentId.slice(0, -1).replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
+  if (!decoded || encodeSearchKey(decoded) !== documentId) {
+    throw new Error('Invalid attachment search document ID during chunk purge');
+  }
+  return decoded;
+}
+
+async function deleteSearchChunks(config, documentIds) {
+  if (!searchChunkIndexName) {
+    throw new Error('Azure Search chunk index name env var is not configured');
+  }
+  let deletedChunkCount = 0;
+  for (const batch of chunkValues(documentIds.map(getSourceDocumentId), 25)) {
+    const sourceFilter = batch.map((id) => `sourceDocumentId eq '${String(id).replace(/'/g, "''")}'`).join(' or ');
+    let cursor = '';
+    while (true) {
+      const response = await fetch(
+        `${config.endpoint}/indexes/${encodeURIComponent(searchChunkIndexName)}/docs/search?api-version=${SEARCH_API_VERSION}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'api-key': config.adminKey },
+          body: JSON.stringify({
+            search: '*', top: 500, select: 'chunkId,sourceDocumentId', orderby: 'chunkId asc',
+            filter: `(${sourceFilter})${cursor ? ` and chunkId gt '${String(cursor).replace(/'/g, "''")}'` : ''}`,
+          }),
+        },
+      );
+      if (!response.ok) {
+        throw new Error(`Azure Search chunk purge lookup failed (${response.status}): ${await response.text()}`);
+      }
+      const payload = await response.json();
+      if (!Array.isArray(payload.value)) {
+        throw new Error('Azure Search chunk purge lookup returned an invalid response');
+      }
+      if (payload.value.length === 0) break;
+      for (const chunk of payload.value) {
+        if (!chunk.chunkId || (cursor && chunk.chunkId <= cursor) || !batch.includes(chunk.sourceDocumentId)) {
+          throw new Error('Azure Search chunk purge returned an unexpected source identity');
+        }
+      }
+      const ids = payload.value.map((chunk) => chunk.chunkId);
+      const deletion = await fetch(
+        `${config.endpoint}/indexes/${encodeURIComponent(searchChunkIndexName)}/docs/index?api-version=${SEARCH_API_VERSION}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'api-key': config.adminKey },
+          body: JSON.stringify({ value: ids.map((chunkId) => ({ '@search.action': 'delete', chunkId })) }),
+        },
+      );
+      if (!deletion.ok) {
+        throw new Error(`Azure Search chunk delete failed (${deletion.status}): ${await deletion.text()}`);
+      }
+      const result = await deletion.json();
+      if (!Array.isArray(result.value) || result.value.length !== ids.length
+        || new Set(result.value.map((entry) => entry.key)).size !== ids.length
+        || result.value.some((entry) => entry.status !== true || !ids.includes(entry.key))) {
+        throw new Error('Azure Search rejected chunk purge operations');
+      }
+      deletedChunkCount += ids.length;
+      cursor = ids.at(-1);
+    }
+  }
+  return deletedChunkCount;
+}
+
 async function deleteSearchDocumentsById(documentIds) {
   const normalizedIds = Array.from(new Set(
     (Array.isArray(documentIds) ? documentIds : [])
@@ -94,6 +164,7 @@ async function deleteSearchDocumentsById(documentIds) {
   }
 
   const config = getRequiredSearchWriteConfig();
+  const deletedChunkCount = await deleteSearchChunks(config, normalizedIds);
   const batches = chunkValues(normalizedIds, 500);
   const failures = [];
 
@@ -121,10 +192,15 @@ async function deleteSearchDocumentsById(documentIds) {
     }
 
     const payload = await response.json();
-    const results = Array.isArray(payload.value) ? payload.value : [];
+    if (!Array.isArray(payload.value) || payload.value.length !== batch.length
+      || new Set(payload.value.map((result) => result.key)).size !== batch.length
+      || payload.value.some((result) => !batch.includes(result.key))) {
+      throw new Error('Azure Search document delete returned an invalid response');
+    }
+    const results = payload.value;
 
     results.forEach((result) => {
-      const succeeded = result?.status !== false && Number(result?.statusCode ?? 200) < 400;
+      const succeeded = result?.status === true && Number(result?.statusCode ?? 200) < 400;
 
       if (!succeeded) {
         failures.push({
@@ -147,6 +223,7 @@ async function deleteSearchDocumentsById(documentIds) {
   return {
     deletedDocumentCount: normalizedIds.length,
     batchCount: batches.length,
+    deletedChunkCount,
   };
 }
 
